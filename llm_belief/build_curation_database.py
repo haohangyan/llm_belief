@@ -5,6 +5,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+from tqdm import tqdm
+
 
 TABLE = "llm_evidence_curation"
 STATEMENT_TABLE = "llm_statement_correctness"
@@ -38,7 +40,8 @@ def create_table(connection):
     """)
 
 
-def create_statement_correctness(connection):
+def create_statement_correctness(connection, batch_size=10_000):
+    """Calculate statement scores by streaming deduplicated evidence rows."""
     connection.execute(f"""
         CREATE TABLE {STATEMENT_TABLE} (
             statement_hash INTEGER PRIMARY KEY,
@@ -47,21 +50,54 @@ def create_statement_correctness(connection):
             correctness_percent REAL NOT NULL
         ) WITHOUT ROWID
     """)
-    connection.execute(f"""
-        INSERT INTO {STATEMENT_TABLE}
-        SELECT
-            statement_hash,
-            SUM(CASE WHEN judgment = 'correct' THEN 1 ELSE 0 END),
-            COUNT(*),
-            ROUND(
-                100.0 * SUM(
-                    CASE WHEN judgment = 'correct' THEN 1 ELSE 0 END
-                ) / COUNT(*),
-                2
-            )
+    evidence_count = connection.execute(
+        f"SELECT COUNT(*) FROM {TABLE}"
+    ).fetchone()[0]
+    rows = connection.execute(f"""
+        SELECT statement_hash, judgment
         FROM {TABLE}
-        GROUP BY statement_hash
+        ORDER BY statement_hash
     """)
+    insert_sql = f"INSERT INTO {STATEMENT_TABLE} VALUES (?, ?, ?, ?)"
+    batch = []
+    current_hash = None
+    correct_count = 0
+    total_count = 0
+    statement_count = 0
+
+    def add_score():
+        nonlocal statement_count
+        batch.append((
+            current_hash,
+            correct_count,
+            total_count,
+            round(100.0 * correct_count / total_count, 2),
+        ))
+        statement_count += 1
+        if len(batch) >= batch_size:
+            connection.executemany(insert_sql, batch)
+            batch.clear()
+
+    for statement_hash, judgment in tqdm(
+        rows,
+        total=evidence_count,
+        desc="Calculating statement correctness",
+        unit="evidence",
+        unit_scale=True,
+    ):
+        if current_hash is not None and statement_hash != current_hash:
+            add_score()
+            correct_count = 0
+            total_count = 0
+        current_hash = statement_hash
+        correct_count += judgment == "correct"
+        total_count += 1
+
+    if current_hash is not None:
+        add_score()
+    if batch:
+        connection.executemany(insert_sql, batch)
+    return evidence_count, statement_count
 
 
 def database_row(result, path, line_number):
@@ -188,15 +224,8 @@ def main():
                 f"CREATE INDEX ix_{TABLE}_source_hash ON {TABLE} (source_hash)"
             )
             print("[score] calculating statement correctness", flush=True)
-            create_statement_correctness(connection)
+            stored, statements = create_statement_correctness(connection)
         connection.commit()
-        if not args.append:
-            stored = connection.execute(
-                f"SELECT COUNT(*) FROM {TABLE}"
-            ).fetchone()[0]
-            statements = connection.execute(
-                f"SELECT COUNT(*) FROM {STATEMENT_TABLE}"
-            ).fetchone()[0]
 
     print(f"database={output}")
     if args.append:
