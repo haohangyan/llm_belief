@@ -18,7 +18,7 @@ FILTER_FILENAMES = {
     "gene": "gene_stmt_hashes.pkl",
     "famplex": "famplex_stmt_hashes.pkl",
     "chemical-gene": "chemical_gene_stmt_hashes.pkl",
-    "signor-chemical-gene": "signor_chemical_gene_stmt_hashes.pkl",
+    "gene-go": "gene_go_stmt_hashes.pkl",
 }
 
 
@@ -32,9 +32,14 @@ def statement_has_chemical_gene(statement):
     return "CHEBI" in namespaces and bool({"HGNC", "FPLX"} & namespaces)
 
 
-def statement_has_source(statement, source_api):
-    """Return whether a statement has evidence from the given source."""
-    return any(evidence.source_api == source_api for evidence in statement.evidence)
+def statement_has_gene_go(statement):
+    """Return whether direct agents include a gene/family and a GO term."""
+    namespaces = {
+        agent.get_grounding()[0]
+        for agent in statement.agent_list()
+        if agent is not None
+    }
+    return "GO" in namespaces and bool({"HGNC", "FPLX"} & namespaces)
 
 
 def statement_is_gene_only(statement, specific_only):
@@ -70,9 +75,7 @@ def build_statement_hashes(
         raise ValueError(f"Unknown filters: {', '.join(sorted(unknown))}")
 
     hash_sets = {name: set() for name in filters}
-    needs_chemical = bool(
-        {"chemical-gene", "signor-chemical-gene"} & hash_sets.keys()
-    )
+    needs_chemical = "chemical-gene" in hash_sets
 
     csv.field_size_limit(sys.maxsize)
     with gzip.open(
@@ -108,11 +111,10 @@ def build_statement_hashes(
             if "chemical-gene" in hash_sets and chemical_gene:
                 hash_sets["chemical-gene"].add(statement_hash)
             if (
-                "signor-chemical-gene" in hash_sets
-                and chemical_gene
-                and statement_has_source(statement, "signor")
+                "gene-go" in hash_sets
+                and statement_has_gene_go(statement)
             ):
-                hash_sets["signor-chemical-gene"].add(statement_hash)
+                hash_sets["gene-go"].add(statement_hash)
             if row_number % 100_000 == 0:
                 rows.set_postfix(
                     **{
