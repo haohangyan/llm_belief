@@ -14,7 +14,7 @@ from tqdm import tqdm
 
 EVIDENCE_TABLE = "llm_evidence_curation"
 STATEMENT_TABLE = "llm_statement_correctness"
-STATEMENT_PROPERTY = "llm_correctness:string"
+STATEMENT_PROPERTY = "llm_strength:string"
 HASH_MASK = (1 << 64) - 1
 JUDGMENT_CODES = {"incorrect": 0, "correct": 1, "uncertain": 2}
 CODE_JUDGMENTS = {code: judgment for judgment, code in JUDGMENT_CODES.items()}
@@ -113,10 +113,10 @@ def write_evidence_updates(connection, source, output):
     return counts, missing_source_hash
 
 
-def statement_strength(correct_count, total_count):
-    if 100 * correct_count < 33 * total_count:
+def statement_strength(correctness_percent, total_count):
+    if correctness_percent <= 33.33:
         return "weak"
-    if 100 * correct_count > 66 * total_count and total_count >= 3:
+    if correctness_percent > 66.66 and total_count >= 3:
         return "strong"
     return "medium"
 
@@ -129,15 +129,15 @@ def _write_statement_batch(connection, batch, writer, counts):
     )
     rows = connection.execute(f"""
         SELECT wanted.statement_hash,
-               correctness.correct_count,
+               correctness.correctness_percent,
                correctness.total_count
         FROM wanted_statement AS wanted
         JOIN {STATEMENT_TABLE} AS correctness
           ON correctness.statement_hash = wanted.statement_hash
     """)
     strengths = {
-        statement_hash: statement_strength(correct_count, total_count)
-        for statement_hash, correct_count, total_count in rows
+        statement_hash: statement_strength(correctness_percent, total_count)
+        for statement_hash, correctness_percent, total_count in rows
     }
     for row, statement_hash in batch:
         strength = strengths.get(statement_hash)
