@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 import sqlite3
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -16,19 +17,11 @@ EVIDENCE_TABLE = "llm_evidence_curation"
 STATEMENT_TABLE = "llm_statement_correctness"
 STATEMENT_PROPERTY = "llm_strength:string"
 HASH_MASK = (1 << 64) - 1
-JUDGMENT_CODES = {"incorrect": 0, "correct": 1, "uncertain": 2}
-CODE_JUDGMENTS = {code: judgment for judgment, code in JUDGMENT_CODES.items()}
 PYSTOW_HOME = Path(os.environ.get("PYSTOW_HOME", Path.home() / ".data"))
 DEFAULT_EVIDENCE_NODES = (
-    PYSTOW_HOME
-    / "indra"
-    / "cogex"
-    / "indra_db_evidence"
-    / "nodes_Evidence.tsv.gz"
+    PYSTOW_HOME / "indra" / "cogex" / "indra_db_evidence" / "nodes_Evidence.tsv.gz"
 )
-DEFAULT_STATEMENT_EDGES = (
-    PYSTOW_HOME / "indra" / "cogex" / "database" / "edges.tsv.gz"
-)
+DEFAULT_STATEMENT_EDGES = PYSTOW_HOME / "indra" / "cogex" / "database" / "edges.tsv.gz"
 
 
 def _require_columns(header, required, path):
@@ -46,48 +39,54 @@ def _check_tables(connection, database, required_tables):
     }
     missing = set(required_tables) - tables
     if missing:
-        raise ValueError(
-            f"{database} is missing tables: {', '.join(sorted(missing))}"
-        )
+        raise ValueError(f"{database} is missing tables: {', '.join(sorted(missing))}")
 
 
 def evidence_key(statement_hash, source_hash):
-    return (
-        (int(statement_hash) & HASH_MASK) << 64
-        | (int(source_hash) & HASH_MASK)
-    )
+    return (int(statement_hash) & HASH_MASK) << 64 | (int(source_hash) & HASH_MASK)
 
 
-def load_evidence_judgments(connection):
-    judgments = {}
-    rows = connection.execute(f"""
-        SELECT statement_hash, source_hash, judgment
+def load_evidence_curations(connection):
+    curations = {}
+    rows = connection.execute(
+        f"""
+        SELECT statement_hash, source_hash, judgment, error_category, explanation
         FROM {EVIDENCE_TABLE}
-    """)
-    for statement_hash, source_hash, judgment in tqdm(
-        rows, desc="Loading LLM judgments", unit="row"
+    """
+    )
+    for statement_hash, source_hash, judgment, error_category, explanation in tqdm(
+        rows, desc="Loading LLM curations", unit="row"
     ):
-        judgments[evidence_key(statement_hash, source_hash)] = (
-            JUDGMENT_CODES[judgment]
-        )
-    return judgments
+        if judgment == "correct":
+            value = ("correct", explanation)
+        elif judgment == "incorrect":
+            value = (sys.intern(error_category or "incorrect"), explanation)
+        else:
+            value = (None, None)
+        curations[evidence_key(statement_hash, source_hash)] = value
+    return curations
 
 
 def write_evidence_updates(connection, source, output):
-    judgments = load_evidence_judgments(connection)
+    curations = load_evidence_curations(connection)
     counts = Counter()
     missing_source_hash = 0
     with gzip.open(source, "rt") as source_file, gzip.open(output, "wt") as out_file:
         reader = csv.reader(source_file, delimiter="\t")
         header = next(reader)
-        _require_columns(
-            header, ("id:ID", "stmt_hash:int", "evidence:string"), source
-        )
+        _require_columns(header, ("id:ID", "stmt_hash:int", "evidence:string"), source)
         id_index = header.index("id:ID")
         statement_index = header.index("stmt_hash:int")
         evidence_index = header.index("evidence:string")
         writer = csv.writer(out_file, delimiter="\t")
-        writer.writerow(("id:ID", ":LABEL", "llm_verification:string"))
+        writer.writerow(
+            (
+                "id:ID",
+                ":LABEL",
+                "llm_verification:string",
+                "llm_explanation:string",
+            )
+        )
 
         for row in tqdm(reader, desc="Matching Evidence nodes", unit="node"):
             evidence = json.loads(row[evidence_index])
@@ -95,14 +94,24 @@ def write_evidence_updates(connection, source, output):
             if source_hash is None:
                 missing_source_hash += 1
                 continue
-            judgment = CODE_JUDGMENTS.get(
-                judgments.get(
-                    evidence_key(row[statement_index], source_hash)
+            curation = curations.get(evidence_key(row[statement_index], source_hash))
+            if curation is None:
+                counts["unmatched"] += 1
+                continue
+            verification, explanation = curation
+            if verification is None:
+                counts["uncertain"] += 1
+                continue
+            judgment = "correct" if verification == "correct" else "incorrect"
+            counts[judgment] += 1
+            writer.writerow(
+                (
+                    row[id_index],
+                    "Evidence",
+                    verification,
+                    explanation,
                 )
             )
-            counts[judgment or "unmatched"] += 1
-            if judgment in {"correct", "incorrect"}:
-                writer.writerow((row[id_index], "Evidence", judgment))
 
     matched = counts["correct"] + counts["incorrect"]
     if not matched:
@@ -127,14 +136,16 @@ def _write_statement_batch(connection, batch, writer, counts):
         "INSERT OR IGNORE INTO wanted_statement VALUES (?)",
         ((statement_hash,) for _, statement_hash in batch),
     )
-    rows = connection.execute(f"""
+    rows = connection.execute(
+        f"""
         SELECT wanted.statement_hash,
                correctness.correctness_percent,
                correctness.total_count
         FROM wanted_statement AS wanted
         JOIN {STATEMENT_TABLE} AS correctness
           ON correctness.statement_hash = wanted.statement_hash
-    """)
+    """
+    )
     strengths = {
         statement_hash: statement_strength(correctness_percent, total_count)
         for statement_hash, correctness_percent, total_count in rows
@@ -150,11 +161,13 @@ def _write_statement_batch(connection, batch, writer, counts):
 
 
 def write_statement_updates(connection, source, output, batch_size):
-    connection.execute("""
+    connection.execute(
+        """
         CREATE TEMP TABLE wanted_statement (
             statement_hash INTEGER PRIMARY KEY
         ) WITHOUT ROWID
-    """)
+    """
+    )
     counts = Counter()
     batch = []
     with gzip.open(source, "rt") as source_file, gzip.open(output, "wt") as out_file:
@@ -191,12 +204,8 @@ def main():
     )
     parser.add_argument("database", type=Path)
     parser.add_argument("output_directory", type=Path)
-    parser.add_argument(
-        "--evidence-nodes", type=Path, default=DEFAULT_EVIDENCE_NODES
-    )
-    parser.add_argument(
-        "--statement-edges", type=Path, default=DEFAULT_STATEMENT_EDGES
-    )
+    parser.add_argument("--evidence-nodes", type=Path, default=DEFAULT_EVIDENCE_NODES)
+    parser.add_argument("--statement-edges", type=Path, default=DEFAULT_STATEMENT_EDGES)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--statements-only",
@@ -223,9 +232,7 @@ def main():
         raise ValueError("--batch-size must be positive")
 
     args.output_directory.mkdir(parents=True, exist_ok=True)
-    statement_output = (
-        args.output_directory / "edges_indra_rel_llm_verification.tsv.gz"
-    )
+    statement_output = args.output_directory / "edges_indra_rel_llm_verification.tsv.gz"
 
     uri = f"file:{args.database.resolve()}?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:
