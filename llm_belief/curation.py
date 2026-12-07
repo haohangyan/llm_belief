@@ -5,6 +5,7 @@ from indra.sources import SOURCE_INFO
 from llm_belief.context import (
     get_chemical_context,
     get_go_context,
+    get_go_namespace,
     statement_has_chemical,
     statement_has_go,
 )
@@ -166,8 +167,50 @@ def statement_specific_instruction(statement):
         not isinstance(statement, str) and statement_has_chemical(statement)
     )
     protein_target = len(agents) > 1 and _is_protein_agent(agents[1])
+    go_namespace = get_go_namespace(agents[1]) if len(agents) > 1 else None
 
-    if chemical_statement and not protein_target:
+    if go_namespace == "biological_process":
+        activation_meaning = (
+            f"{subject} positively regulates the biological process {object_}, "
+            "increasing its occurrence, rate, or extent. This target is a "
+            "process, not a protein activity, so do not apply act_vs_amt. A "
+            "marker change supports the relation only when the evidence uses "
+            "it as evidence that the process increased."
+        )
+        inhibition_meaning = (
+            f"{subject} negatively regulates the biological process {object_}, "
+            "reducing its occurrence, rate, or extent. This target is a process, "
+            "not a protein activity, so do not apply act_vs_amt. A marker change "
+            "supports the relation only when the evidence uses it as evidence "
+            "that the process decreased."
+        )
+    elif go_namespace == "molecular_function":
+        activation_meaning = (
+            f"{subject} increases or enables the molecular function {object_}. "
+            "The target is the GO function, not the abundance of a protein that "
+            "performs it."
+        )
+        inhibition_meaning = (
+            f"{subject} decreases or blocks the molecular function {object_}. "
+            "The target is the GO function, not the abundance of a protein that "
+            "performs it."
+        )
+    elif go_namespace == "cellular_component":
+        activation_meaning = (
+            f"{object_} is a cellular component or location, not an activity or "
+            f"process. Accept Activation only when the evidence clearly says "
+            f"{subject} positively regulates its formation, assembly, abundance, "
+            "integrity, or availability. Events or stress occurring in the "
+            "component do not match."
+        )
+        inhibition_meaning = (
+            f"{object_} is a cellular component or location, not an activity or "
+            f"process. Accept Inhibition only when the evidence clearly says "
+            f"{subject} negatively regulates its formation, assembly, abundance, "
+            "integrity, or availability. Events or stress occurring in the "
+            "component do not match."
+        )
+    elif chemical_statement and not protein_target:
         activation_meaning = (
             f"{subject} has a positive causal effect on {object_}. For this "
             "non-protein target, increased amount, production, occurrence, "
@@ -180,7 +223,7 @@ def statement_specific_instruction(statement):
             "blocked entry or replication, or reduced severity can support "
             "Inhibition. Mere association does not."
         )
-    else:
+    elif protein_target:
         explicit_relation = (
             f"An explicit assertion that {subject} activates {object_} supports "
             "the relation even if a downstream amount change is also reported. "
@@ -210,6 +253,17 @@ def statement_specific_instruction(statement):
             "protein or mRNA level, stability, or degradation are amount changes, "
             "not activity; reject them as act_vs_amt. Generic verbs such as "
             "'downregulates' or 'suppresses' do not establish activity by themselves."
+        )
+    else:
+        activation_meaning = (
+            f"{subject} has a positive causal effect on {object_}, increasing its "
+            "amount, state, occurrence, severity, or other relevant behavior. "
+            "Mere association does not support Activation."
+        )
+        inhibition_meaning = (
+            f"{subject} has a negative causal effect on {object_}, reducing or "
+            "blocking its amount, state, occurrence, severity, or other relevant "
+            "behavior. Mere association does not support Inhibition."
         )
 
     meanings = {

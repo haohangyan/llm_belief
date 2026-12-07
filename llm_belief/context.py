@@ -33,6 +33,17 @@ def statement_has_go(statement):
     )
 
 
+def get_go_namespace(agent):
+    """Return the GO namespace for an agent, if available."""
+    if agent is None or not agent.db_refs.get("GO"):
+        return None
+    from indra.databases import go_client
+
+    go_id = agent.db_refs["GO"]
+    go_id = go_id if go_id.startswith("GO:") else f"GO:{go_id}"
+    return go_client.get_namespace(go_id)
+
+
 def get_go_context(statement):
     """Return ontology context for GO-grounded statement agents."""
     from indra.databases import go_client
@@ -53,7 +64,7 @@ def get_go_context(statement):
             f"  Original text: {agent.db_refs.get('TEXT', agent.name)}",
             f"  GO ID: {go_id}",
             f"  Official label: {go_client.get_go_label(go_id) or agent.name}",
-            f"  Namespace: {go_client.get_namespace(go_id) or 'unknown'}",
+            f"  Namespace: {get_go_namespace(agent) or 'unknown'}",
         ])
 
     if not lines:
