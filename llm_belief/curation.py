@@ -2,7 +2,12 @@
 
 from indra.sources import SOURCE_INFO
 
-from llm_belief.context import get_chemical_context, statement_has_chemical
+from llm_belief.context import (
+    get_chemical_context,
+    get_go_context,
+    statement_has_chemical,
+    statement_has_go,
+)
 
 
 ERROR_CATEGORIES = (
@@ -123,6 +128,19 @@ CHEMICAL_CURATION_INSTRUCTIONS = """CHEMICAL STATEMENT RULES
 - A parent compound, metabolite, salt, or molecular form is not automatically
   interchangeable with another form unless the supplied mapping or evidence
   supports that identity."""
+
+GO_CURATION_INSTRUCTIONS = """GO STATEMENT RULES
+- Use the namespace in GO entity context to interpret the target correctly.
+- biological_process terms denote processes or outcomes. Activation and
+  Inhibition mean a positive or negative effect on the process's occurrence,
+  rate, or extent.
+- molecular_function terms denote molecular activities or functions. Judge
+  whether the evidence changes performance of that function.
+- cellular_component terms denote cellular locations or structures, not
+  processes or activities.
+- The original extraction text must denote the same concept as the mapped GO
+  term; a related marker, cell type, location, or broader process is not
+  automatically equivalent."""
 
 
 _PROTEIN_NAMESPACES = {"HGNC", "UP", "FPLX", "NXPFA", "IP", "PF"}
@@ -251,11 +269,18 @@ def build_prompt(
     chemical_statement = (
         not isinstance(statement, str) and statement_has_chemical(statement)
     )
+    go_statement = (
+        not isinstance(statement, str) and statement_has_go(statement)
+    )
     instructions = CURATION_INSTRUCTIONS
     chemical_context = ""
+    go_context = ""
     if chemical_statement:
         instructions += f"\n\n{CHEMICAL_CURATION_INSTRUCTIONS}"
         chemical_context = get_chemical_context(statement) or ""
+    if go_statement:
+        instructions += f"\n\n{GO_CURATION_INSTRUCTIONS}"
+        go_context = get_go_context(statement) or ""
     abstract_context = f"Abstract:\n{abstract}" if abstract else ""
     entity_context = uniprot_context or ""
     family_context = famplex_context or ""
@@ -265,6 +290,7 @@ def build_prompt(
         abstract_context,
         mesh_context,
         chemical_context,
+        go_context,
         entity_context,
         family_context,
         source_context,

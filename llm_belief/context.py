@@ -25,6 +25,46 @@ def statement_has_chemical(statement):
     )
 
 
+def statement_has_go(statement):
+    """Return whether a direct statement agent has GO grounding."""
+    return any(
+        agent is not None and agent.db_refs.get("GO")
+        for agent in statement.agent_list()
+    )
+
+
+def get_go_context(statement):
+    """Return ontology context for GO-grounded statement agents."""
+    from indra.databases import go_client
+
+    lines = []
+    seen = set()
+    for agent in statement.agent_list():
+        if agent is None or not agent.db_refs.get("GO"):
+            continue
+        go_id = agent.db_refs["GO"]
+        go_id = go_id if go_id.startswith("GO:") else f"GO:{go_id}"
+        if go_id in seen:
+            continue
+        seen.add(go_id)
+
+        lines.extend([
+            f"- Statement agent: {agent.name}",
+            f"  Original text: {agent.db_refs.get('TEXT', agent.name)}",
+            f"  GO ID: {go_id}",
+            f"  Official label: {go_client.get_go_label(go_id) or agent.name}",
+            f"  Namespace: {go_client.get_namespace(go_id) or 'unknown'}",
+        ])
+
+    if not lines:
+        return None
+    return """GO ENTITY CONTEXT
+Use the original text and ontology mapping to verify the entity's meaning. This
+context identifies the entity but does not establish the stated relation.
+
+""" + "\n".join(lines)
+
+
 def get_chemical_context(statement):
     """Return local ChEBI-based entity context for chemical agents."""
     from indra.databases import drugbank_client

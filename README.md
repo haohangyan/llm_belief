@@ -103,13 +103,96 @@ python -m llm_belief.process_gene_statements \
 `results_*.jsonl`. It can be repeated when completed results are split across
 multiple directories.
 
-### Process FamPlex statements
+### Reprocess context-sensitive errors
 
-First build the FamPlex statement hash set:
+After adding modification-site or UniProt processed-product context, rerun
+only old incorrect evidence that can be affected:
 
 ```bash
-python -m llm_belief.build_famplex_hashes
+python -m llm_belief.reprocess_context_updates \
+  /path/to/results_directory \
+  --processed-statements /path/to/processed_statements.tsv.gz \
+  --workers 64 \
+  --server http://127.0.0.1:8000/v1 \
+  --server http://127.0.0.1:8001/v1
 ```
+
+The command first scans the existing `results_*.jsonl` files and keeps only
+the relevant incorrect evidence keys, then scans the processed statement dump.
+It does not need the SQLite database. Add `--dry-run` to report the affected
+evidence count and processed-product gene percentage without calling the model
+or writing result files.
+
+The command writes `results_zz_context_updates_*.jsonl` into the result
+directory. These files sort after the original result files, so rebuilding the
+SQLite database replaces the old judgments for matching evidence keys.
+
+### Build filtered statement hash sets
+
+Scan the processed statement dump once to build gene-only, FamPlex, and
+chemical-gene hash sets:
+
+```bash
+python -m llm_belief.filter_statement_hashes
+```
+
+The files are written beside the processed statement dump. Use `--filters`
+to build only selected sets, for example `--filters gene chemical-gene`.
+
+### Export the human-curated gene-GO benchmark
+
+Use the `gene-go` hash set to select human-curated evidence from the processed
+statement dump:
+
+```bash
+python -m llm_belief.export_go_curation_benchmark \
+  --curations /path/to/indra_assembly_curations.json \
+  --processed-statements /path/to/processed_statements.tsv.gz \
+  --statement-hashes /path/to/gene_go_stmt_hashes.pkl \
+  --output benchmarks/indra_curation_gene_go_benchmark.jsonl
+```
+
+Add `--refresh-curations` in an environment with INDRA DB API credentials to
+download the current curations before exporting.
+
+### Export and run the SIGNOR chemical benchmark
+
+Export textual SIGNOR evidence for the filtered chemical-gene statements into
+a standalone benchmark file:
+
+```bash
+python -m llm_belief.export_signor_chemical_benchmark \
+  --processed-statements /path/to/processed_statements.tsv.gz \
+  --statement-hashes /path/to/chemical_gene_stmt_hashes.pkl \
+  --output /path/to/signor_chemical_benchmark.jsonl
+```
+
+The full export can contain curated relations whose details are only available
+in a referenced table or figure. Such records must be separated through manual
+review before using the file as a text-entailment benchmark; the exporter does
+not assign text-support labels automatically.
+
+Run it against a local vLLM or another OpenAI-compatible endpoint:
+
+```bash
+python -m llm_belief.benchmark \
+  --benchmark-file /path/to/signor_chemical_benchmark.jsonl \
+  --provider local \
+  --model openai/gpt-oss-120b \
+  --base-url http://127.0.0.1:8001/v1 \
+  --context full \
+  --workers 16 \
+  --max-tokens 512 \
+  --reasoning-effort low \
+  --output outputs/gpt-oss-120b_signor_chemical.jsonl
+```
+
+For a hosted OpenAI-compatible endpoint, set `OPENAI_API_KEY` and replace
+`--base-url`. The full SIGNOR export is positive-only and measures recall. A
+manually reviewed explicit silver set can include confirmed negative examples
+and report accuracy, but should be documented as a separate reviewed artifact.
+
+### Process FamPlex statements
 
 Then pass that set to the large-scale processor:
 
@@ -210,15 +293,16 @@ The outputs and added CoGEx properties are:
 
 | Output | Property | Values |
 | --- | --- | --- |
-| `nodes_Evidence_llm_verification.tsv.gz` | `Evidence.llm_verification` | `correct`, `incorrect` |
-| `edges_indra_rel_llm_verification.tsv.gz` | `indra_rel.llm_correctness` | `weak`, `medium`, `strong` |
+| `nodes_Evidence_llm_verification.tsv.gz` | `Evidence.llm_verification` | `correct`, or the error category for incorrect evidence |
+| `nodes_Evidence_llm_verification.tsv.gz` | `Evidence.llm_explanation` | LLM explanation text |
+| `edges_indra_rel_llm_verification.tsv.gz` | `indra_rel.llm_strength` | `weak`, `medium`, `strong` |
 
 Statement correctness levels are calculated as follows:
 
-- `weak`: less than 33% of evidence is correct;
-- `medium`: 33% through 66%, or over 66% with fewer than three pieces of
-  evidence;
-- `strong`: over 66% with at least three pieces of evidence.
+- `weak`: at most 33.33% of evidence is correct;
+- `medium`: over 33.33% through 66.66%, or over 66.66% with fewer than
+  three pieces of evidence;
+- `strong`: over 66.66% with at least three pieces of evidence.
 
 The generated files are inputs to CoGEx partial ingestion; this package does
 not modify Neo4j directly.
@@ -231,8 +315,9 @@ not modify Neo4j directly.
 | `reasoning_benchmark` | Run a grid of reasoning efforts and token limits. |
 | `pmcid_map` | Export the PMCID-to-PMID lookup used by large runs. |
 | `abstract_cache` | Build or update the PubMed abstract cache. |
-| `build_famplex_hashes` | Create the FamPlex statement hash set. |
+| `filter_statement_hashes` | Create gene, FamPlex, and chemical-gene statement hash sets. |
 | `process_gene_statements` | Verify every evidence item for a statement hash set. |
+| `reprocess_context_updates` | Rerun errors affected by site or processed-product context. |
 | `add_database_evidence` | Add textless database evidence as correct results. |
 | `build_curation_database` | Build or append to the SQLite result database. |
 | `add_statement_correctness` | Rebuild only the statement score table. |
