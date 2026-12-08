@@ -19,6 +19,7 @@ FILTER_FILENAMES = {
     "famplex": "famplex_stmt_hashes.pkl",
     "chemical-gene": "chemical_gene_stmt_hashes.pkl",
     "gene-go": "gene_go_stmt_hashes.pkl",
+    "fully-grounded": "fully_grounded_stmt_hashes.pkl",
 }
 
 
@@ -40,6 +41,15 @@ def statement_has_gene_go(statement):
         if agent is not None
     }
     return "GO" in namespaces and bool({"HGNC", "FPLX"} & namespaces)
+
+
+def statement_is_fully_grounded(statement):
+    """Match the fully grounded filter used by the CoGEx export."""
+    agents = statement.real_agent_list()
+    return len(agents) >= 2 and all(
+        set(agent.db_refs) - {"TEXT", "TEXT_NORM"}
+        for agent in agents
+    )
 
 
 def statement_is_gene_only(statement, specific_only):
@@ -115,6 +125,11 @@ def build_statement_hashes(
                 and statement_has_gene_go(statement)
             ):
                 hash_sets["gene-go"].add(statement_hash)
+            if (
+                "fully-grounded" in hash_sets
+                and statement_is_fully_grounded(statement)
+            ):
+                hash_sets["fully-grounded"].add(statement_hash)
             if row_number % 100_000 == 0:
                 rows.set_postfix(
                     **{
