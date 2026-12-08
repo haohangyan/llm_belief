@@ -45,8 +45,6 @@ def analyze(processed_statements, statement_hashes, top):
         pending = set(pickle.load(file))
     requested = len(pending)
     categories = Counter()
-    statement_types = Counter()
-    category_types = Counter()
 
     csv.field_size_limit(sys.maxsize)
     with gzip.open(
@@ -68,10 +66,7 @@ def analyze(processed_statements, statement_hashes, top):
                 agent_category(agent)
                 for agent in statement.real_agent_list()
             ))
-            statement_type = statement.__class__.__name__
             categories[category] += 1
-            statement_types[statement_type] += 1
-            category_types[(category, statement_type)] += 1
             if not pending:
                 break
 
@@ -82,14 +77,6 @@ def analyze(processed_statements, statement_hashes, top):
     print("\nEntity categories")
     for category, count in categories.most_common(top):
         print(f"{category}\t{count:,}")
-
-    print("\nStatement types")
-    for statement_type, count in statement_types.most_common(top):
-        print(f"{statement_type}\t{count:,}")
-
-    print("\nEntity category and statement type")
-    for (category, statement_type), count in category_types.most_common(top):
-        print(f"{category}\t{statement_type}\t{count:,}")
 
 
 def main():
