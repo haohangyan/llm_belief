@@ -7,11 +7,16 @@ from llm_belief.context import (
     get_go_context,
     get_go_namespace,
     get_mesh_context,
+    get_mesh_entity_type,
     statement_has_chemical,
     statement_has_go,
     statement_has_mesh,
 )
-from llm_belief.grounding import agent_has_mapping
+from llm_belief.grounding import (
+    agent_has_mapping,
+    get_agent_mapping,
+    iter_agent_refs,
+)
 
 
 ERROR_CATEGORIES = (
@@ -62,6 +67,14 @@ INDRA statement is supported by its evidence sentence.
 RULES
 - Before deciding, identify the statement's relation type, subject, and object,
   then compare the evidence with that exact meaning.
+- Validate each Agent against its raw evidence span before using its normalized
+  name or ontology mapping. A mapping is an extraction hypothesis, not proof of
+  identity. Short abbreviations and symbols are especially ambiguous; reject as
+  grounding when the raw span has a different meaning in the sentence.
+- A raw span that is only a detached property or relation fragment, such as
+  "activity", "expression", "formation", or "induction", is not a complete
+  biological entity. Reject it as entity_boundaries unless it explicitly names
+  the same complete process or concept encoded by the Agent.
 - Judge whether the evidence discusses the stated relation; positive experimental
   confirmation is not required.
 - Use the hypothesis category only when speculative or prospective language
@@ -77,10 +90,11 @@ RULES
   itself was reduced or blocked by another intervention. Evidence that A had no
   effect on B does not support either activation or inhibition; use the
   negative_result error category.
-- Supporting context is only for resolving ambiguity, not for inferring a relation.
-- Curated database evidence may refer to a table or figure whose detailed result
-  is not included in the visible text. In that case, prefer accepted unless the
-  visible text clearly contradicts the statement.
+- Supporting context, including an abstract, is only for resolving identity or
+  terminology. It cannot supply a relation or outcome missing from the evidence.
+- A table or figure reference supports a statement only when the visible evidence
+  or source-provided structured record states the relevant result. Do not invent
+  an unshown result merely because the source is a curated database.
 - For INDRA gene-level agents, a relation to a processed product or peptide
   identified in supporting context is the same relation to that agent. In
   particular, physical binding to such a product supports a Complex statement
@@ -98,11 +112,17 @@ RULES
   A induces B phosphorylation.
   Compose polarity carefully: if inhibiting A blocks activation of B, A activates
   B; if A inhibits B phosphorylation, this can support Dephosphorylation(A, B).
+- Treat interventions as operations on an entity, not as the entity's own causal
+  sign. If inhibiting, knocking down, deleting, or losing A decreases B, this
+  supports positive regulation of B by A, not Inhibition(A, B). If reducing A
+  increases B, it supports negative regulation of B by A.
 - In modification statements, None means the enzyme or regulator is unspecified,
   not missing. Phosphorylation(None, X) is supported when X phosphorylation is
   discussed.
-- Check mutation, modification, activity, location, and site conditions only when
-  they are encoded in the statement.
+- Check mutation, modification, activity, location, and site conditions when they
+  are encoded in the statement. Conversely, evidence restricted to a mutant,
+  deleted, inhibited, or otherwise conditioned form does not automatically
+  support the corresponding unconditioned Agent.
 - Use accepted when the extraction is supported, rejected when it is not, and
   uncertain only when the evidence is genuinely insufficient.
 - When rejected, error_category must be one of:
@@ -120,13 +140,15 @@ CHEMICAL_CURATION_INSTRUCTIONS = """CHEMICAL STATEMENT RULES
   relation. Chemical mappings in supporting context are candidates, not proof.
 - Treat short names and abbreviations as ambiguous. If the evidence uses one for
   a different entity, such as a protein, genotype, diet, or virus, reject it as
-  grounding; do not force it to match the candidate chemical name.
+  grounding; do not force it to match the candidate chemical name. This remains
+  true even when an ontology mapping or canonical chemical name is supplied.
 - Reject as entity_boundaries when a subject or object span is only a generic
   process or property, such as "formation", "expression", "synthesis", or
   "activity", rather than a complete mention of the stated entity.
-- For a non-protein target, Activation and Inhibition describe a positive or
-  negative causal effect on its amount, state, occurrence, severity, entry,
-  replication, or other relevant behavior; do not require protein activity.
+- Interpret Activation and Inhibition from the target's semantic type. A disease
+  or process can increase or decrease in occurrence or severity, but a chemical
+  substance's amount, concentration, production, synthesis, secretion, or release
+  is an amount change and does not by itself support Activation or Inhibition.
 - Binding alone supports a Complex statement but does not by itself establish
   Activation or Inhibition.
 - A parent compound, metabolite, salt, or molecular form is not automatically
@@ -150,8 +172,9 @@ GO_CURATION_INSTRUCTIONS = """GO STATEMENT RULES
 MESH_CURATION_INSTRUCTIONS = """MESH STATEMENT RULES
 - MeSH covers different entity types, including diseases, chemicals, proteins,
   anatomy, and biological processes. Use the entity type in MeSH context.
-- Treat an exact INDRA ontology mapping as the same entity, but do not equate
-  merely related MeSH concepts.
+- Use an exact INDRA ontology mapping only after the original evidence span has
+  been validated. The mapping does not override a different local meaning, and
+  merely related MeSH concepts are not equivalent.
 - For disease or process targets, Activation and Inhibition mean a causal
   increase or decrease in occurrence, severity, or extent. Association alone
   is not sufficient."""
@@ -162,6 +185,18 @@ _PROTEIN_NAMESPACES = {"HGNC", "UP", "FPLX", "NXPFA", "IP", "PF"}
 
 def _is_protein_agent(agent):
     return bool(agent and agent_has_mapping(agent, _PROTEIN_NAMESPACES))
+
+
+def _mesh_target_type(agent):
+    """Return one unambiguous MeSH semantic type for an Agent."""
+    if agent is None:
+        return None
+    entity_types = {
+        get_mesh_entity_type(agent, identifier)
+        for namespace, identifier in iter_agent_refs(agent)
+        if namespace == "MESH"
+    }
+    return next(iter(entity_types)) if len(entity_types) == 1 else None
 
 
 def statement_specific_instruction(statement):
@@ -176,8 +211,11 @@ def statement_specific_instruction(statement):
     chemical_statement = (
         not isinstance(statement, str) and statement_has_chemical(statement)
     )
-    protein_target = len(agents) > 1 and _is_protein_agent(agents[1])
-    go_namespace = get_go_namespace(agents[1]) if len(agents) > 1 else None
+    target = agents[1] if len(agents) > 1 else None
+    protein_target = _is_protein_agent(target)
+    chemical_target = bool(target and get_agent_mapping(target, "CHEBI"))
+    go_namespace = get_go_namespace(target)
+    mesh_target_type = _mesh_target_type(target)
 
     if go_namespace == "biological_process":
         activation_meaning = (
@@ -220,19 +258,6 @@ def statement_specific_instruction(statement):
             "integrity, or availability. Events or stress occurring in the "
             "component do not match."
         )
-    elif chemical_statement and not protein_target:
-        activation_meaning = (
-            f"{subject} has a positive causal effect on {object_}. For this "
-            "non-protein target, increased amount, production, occurrence, "
-            "severity, entry, replication, or other relevant behavior can "
-            "support Activation. Mere association does not."
-        )
-        inhibition_meaning = (
-            f"{subject} has a negative causal effect on {object_}. For this "
-            "non-protein target, suppression, reduced amount or occurrence, "
-            "blocked entry or replication, or reduced severity can support "
-            "Inhibition. Mere association does not."
-        )
     elif protein_target:
         explicit_relation = (
             f"An explicit assertion that {subject} activates {object_} supports "
@@ -264,16 +289,46 @@ def statement_specific_instruction(statement):
             "not activity; reject them as act_vs_amt. Generic verbs such as "
             "'downregulates' or 'suppresses' do not establish activity by themselves."
         )
-    else:
+    elif chemical_target or mesh_target_type == "small_molecule":
         activation_meaning = (
-            f"{subject} has a positive causal effect on {object_}, increasing its "
-            "amount, state, occurrence, severity, or other relevant behavior. "
-            "Mere association does not support Activation."
+            f"{subject} positively regulates a functional state or activity of "
+            f"the chemical substance {object_}. A change only in its amount, "
+            "concentration, production, synthesis, secretion, or release is an "
+            "amount change and does not support Activation."
         )
         inhibition_meaning = (
-            f"{subject} has a negative causal effect on {object_}, reducing or "
-            "blocking its amount, state, occurrence, severity, or other relevant "
-            "behavior. Mere association does not support Inhibition."
+            f"{subject} negatively regulates a functional state or activity of "
+            f"the chemical substance {object_}. A change only in its amount, "
+            "concentration, production, synthesis, secretion, or release is an "
+            "amount change and does not support Inhibition."
+        )
+    elif mesh_target_type in {"disease", "biological_process", "organism"}:
+        activation_meaning = (
+            f"{subject} causally increases {object_}. For this "
+            f"{mesh_target_type.replace('_', ' ')} target, increased occurrence, "
+            "rate, severity, growth, entry, or replication can support Activation. "
+            "Mere association or a marker change does not."
+        )
+        inhibition_meaning = (
+            f"{subject} causally decreases or blocks {object_}. For this "
+            f"{mesh_target_type.replace('_', ' ')} target, reduced occurrence, "
+            "rate, severity, growth, entry, or replication can support Inhibition. "
+            "Mere association or a marker change does not."
+        )
+    else:
+        activation_meaning = (
+            f"{subject} has a positive causal effect on the entity or event "
+            f"{object_}. The evidence must identify that target itself as what "
+            "increases. A change only in a related property, output, marker, or "
+            "broader process does not support Activation, and mere association "
+            "is insufficient."
+        )
+        inhibition_meaning = (
+            f"{subject} has a negative causal effect on the entity or event "
+            f"{object_}. The evidence must identify that target itself as what "
+            "decreases or is blocked. A change only in a related property, output, "
+            "marker, or broader process does not support Inhibition, and mere "
+            "association is insufficient."
         )
 
     meanings = {

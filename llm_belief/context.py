@@ -165,6 +165,32 @@ the evidence. Reject grounding when that text denotes a different entity.
 """ + "\n".join(lines)
 
 
+def _format_mapping(mapping):
+    """Format an ontology mapping without repeating its namespace."""
+    namespace, identifier = mapping
+    prefix = f"{namespace}:"
+    return identifier if identifier.startswith(prefix) else prefix + identifier
+
+
+def get_mesh_entity_type(agent, mesh_id):
+    """Return a MeSH Agent's type, preferring exact cross-ontology mappings."""
+    from indra.ontology.bio import bio_ontology
+
+    for namespace, entity_type in (
+        ("HGNC", "human_gene_protein"),
+        ("UP", "human_gene_protein"),
+        ("FPLX", "protein_family_complex"),
+        ("CHEBI", "small_molecule"),
+    ):
+        if get_agent_mapping(agent, namespace):
+            return entity_type
+
+    go_mapping = get_agent_mapping(agent, "GO")
+    if go_mapping:
+        return bio_ontology.get_type(*go_mapping) or "biological_process"
+    return bio_ontology.get_type("MESH", mesh_id) or "other"
+
+
 def get_mesh_context(statement):
     """Return labels, types, and INDRA mappings for MeSH Agents."""
     from indra.ontology.bio import bio_ontology
@@ -179,12 +205,12 @@ def get_mesh_context(statement):
                 continue
             seen.add(mesh_id)
             name = bio_ontology.get_name("MESH", mesh_id) or agent.name
-            entity_type = bio_ontology.get_type("MESH", mesh_id) or "other"
+            entity_type = get_mesh_entity_type(agent, mesh_id)
             mappings = []
             for target in ("CHEBI", "GO", "FPLX", "HGNC", "UP"):
                 mapping = get_agent_mapping(agent, target)
                 if mapping:
-                    mappings.append(f"{mapping[0]}:{mapping[1]}")
+                    mappings.append(_format_mapping(mapping))
             lines.extend([
                 f"- Statement agent: {agent.name}",
                 f"  Original text: {agent.db_refs.get('TEXT', agent.name)}",
@@ -198,9 +224,9 @@ def get_mesh_context(statement):
     if not lines:
         return None
     return """MESH ENTITY CONTEXT
-Use the label, entity type, and exact ontology mappings to interpret the
-statement Agent. This context identifies entities only; it does not establish
-the stated relation.
+The label, entity type, and ontology mappings describe the assigned grounding.
+They do not prove that the raw evidence span denotes that entity and do not
+establish the stated relation. Validate the original text in the evidence first.
 
 """ + "\n".join(lines)
 
