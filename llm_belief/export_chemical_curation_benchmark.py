@@ -72,7 +72,7 @@ def export_benchmark(
     chemical_gene_rows = 0
     with output.open("w", encoding="utf-8") as file:
         statements = tqdm(
-            iter_tsv_statements(processed_statements),
+            iter_tsv_statements(processed_statements, set(targets_by_statement)),
             desc="Matching curated chemical-gene evidence",
             unit="stmt",
             unit_scale=bool(processed_statements),

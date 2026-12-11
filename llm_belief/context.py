@@ -11,6 +11,10 @@ from urllib.request import urlopen
 
 from tqdm import tqdm
 
+from llm_belief.grounding import (
+    get_agent_mapping,
+    iter_agent_refs,
+)
 from llm_belief.locations import (
     INDRA_DB_LITE_PATH,
     UNIPROT_CACHE_PATH,
@@ -18,28 +22,37 @@ from llm_belief.locations import (
 
 
 def statement_has_chemical(statement):
-    """Return whether a direct statement agent has ChEBI grounding."""
+    """Return whether a direct statement agent maps to ChEBI."""
     return any(
-        agent is not None and agent.db_refs.get("CHEBI")
+        agent is not None and get_agent_mapping(agent, "CHEBI")
         for agent in statement.agent_list()
     )
 
 
 def statement_has_go(statement):
-    """Return whether a direct statement agent has GO grounding."""
+    """Return whether a direct statement agent maps to GO."""
     return any(
-        agent is not None and agent.db_refs.get("GO")
+        agent is not None and get_agent_mapping(agent, "GO")
+        for agent in statement.agent_list()
+    )
+
+
+def statement_has_mesh(statement):
+    """Return whether a direct statement agent has MeSH grounding."""
+    return any(
+        agent is not None and agent.db_refs.get("MESH")
         for agent in statement.agent_list()
     )
 
 
 def get_go_namespace(agent):
     """Return the GO namespace for an agent, if available."""
-    if agent is None or not agent.db_refs.get("GO"):
+    mapping = get_agent_mapping(agent, "GO") if agent is not None else None
+    if not mapping:
         return None
     from indra.databases import go_client
 
-    go_id = agent.db_refs["GO"]
+    go_id = mapping[1]
     go_id = go_id if go_id.startswith("GO:") else f"GO:{go_id}"
     return go_client.get_namespace(go_id)
 
@@ -51,9 +64,10 @@ def get_go_context(statement):
     lines = []
     seen = set()
     for agent in statement.agent_list():
-        if agent is None or not agent.db_refs.get("GO"):
+        mapping = get_agent_mapping(agent, "GO") if agent is not None else None
+        if not mapping:
             continue
-        go_id = agent.db_refs["GO"]
+        go_id = mapping[1]
         go_id = go_id if go_id.startswith("GO:") else f"GO:{go_id}"
         if go_id in seen:
             continue
@@ -88,9 +102,12 @@ def get_chemical_context(statement):
     lines = []
     seen = set()
     for agent in statement.agent_list():
-        if agent is None or not agent.db_refs.get("CHEBI"):
+        mapping = (
+            get_agent_mapping(agent, "CHEBI") if agent is not None else None
+        )
+        if not mapping:
             continue
-        chebi_id = agent.db_refs["CHEBI"]
+        chebi_id = mapping[1]
         chebi_id = (
             chebi_id if chebi_id.startswith("CHEBI:") else f"CHEBI:{chebi_id}"
         )
@@ -148,6 +165,46 @@ the evidence. Reject grounding when that text denotes a different entity.
 """ + "\n".join(lines)
 
 
+def get_mesh_context(statement):
+    """Return labels, types, and INDRA mappings for MeSH Agents."""
+    from indra.ontology.bio import bio_ontology
+
+    lines = []
+    seen = set()
+    for agent in statement.agent_list():
+        if agent is None:
+            continue
+        for namespace, mesh_id in iter_agent_refs(agent):
+            if namespace != "MESH" or mesh_id in seen:
+                continue
+            seen.add(mesh_id)
+            name = bio_ontology.get_name("MESH", mesh_id) or agent.name
+            entity_type = bio_ontology.get_type("MESH", mesh_id) or "other"
+            mappings = []
+            for target in ("CHEBI", "GO", "FPLX", "HGNC", "UP"):
+                mapping = get_agent_mapping(agent, target)
+                if mapping:
+                    mappings.append(f"{mapping[0]}:{mapping[1]}")
+            lines.extend([
+                f"- Statement agent: {agent.name}",
+                f"  Original text: {agent.db_refs.get('TEXT', agent.name)}",
+                f"  MeSH ID: {mesh_id}",
+                f"  Official label: {name}",
+                f"  Entity type: {entity_type}",
+            ])
+            if mappings:
+                lines.append(f"  INDRA ontology mapping: {', '.join(mappings)}")
+
+    if not lines:
+        return None
+    return """MESH ENTITY CONTEXT
+Use the label, entity type, and exact ontology mappings to interpret the
+statement Agent. This context identifies entities only; it does not establish
+the stated relation.
+
+""" + "\n".join(lines)
+
+
 def _mesh_id(mesh_num, is_concept):
     prefix = "C" if is_concept else "D"
     # mesh_num < 66332 and < 588418 use the old six-digit format.
@@ -189,16 +246,23 @@ def load_mesh_terms(pmids):
 
 
 def _candidate_genes(statement):
+    from indra.databases import hgnc_client
+
     names = []
     for agent in statement.agent_list():
-        if (
-            agent
-            and not agent.db_refs.get("FPLX")
-            and (agent.db_refs.get("HGNC") or agent.db_refs.get("UP"))
-            and agent.name
-            and re.fullmatch(r"[A-Za-z0-9-]{2,20}", agent.name)
-        ):
-            names.append(agent.name.upper())
+        if not agent or get_agent_mapping(agent, "FPLX"):
+            continue
+        hgnc_mapping = get_agent_mapping(agent, "HGNC")
+        up_mapping = get_agent_mapping(agent, "UP")
+        if not hgnc_mapping and not up_mapping:
+            continue
+        name = (
+            hgnc_client.get_hgnc_name(hgnc_mapping[1])
+            if hgnc_mapping
+            else agent.name
+        ) or agent.name
+        if name and re.fullmatch(r"[A-Za-z0-9-]{2,20}", name):
+            names.append(name.upper())
     return list(dict.fromkeys(names))
 
 
@@ -514,13 +578,17 @@ def _mentioned_famplex_members(famplex_id, groundings):
 def _format_famplex_context(statement, evidence_text):
     famplex_agents = []
     for agent in statement.agent_list():
-        if agent is not None and agent.db_refs.get("FPLX"):
-            famplex_agents.append((agent.name, agent.db_refs["FPLX"]))
+        mapping = (
+            get_agent_mapping(agent, "FPLX") if agent is not None else None
+        )
+        if mapping:
+            famplex_agents.append((agent.name, mapping[1]))
         if agent is not None:
             for condition in agent.bound_conditions:
                 bound = condition.agent
-                if bound.db_refs.get("FPLX"):
-                    famplex_agents.append((bound.name, bound.db_refs["FPLX"]))
+                mapping = get_agent_mapping(bound, "FPLX")
+                if mapping:
+                    famplex_agents.append((bound.name, mapping[1]))
     if not famplex_agents:
         return None
 

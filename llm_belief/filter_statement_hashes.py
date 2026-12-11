@@ -11,6 +11,8 @@ from indra.statements import stmt_from_json
 from indra_db.readonly_dumping.util import clean_json_loads
 from tqdm import tqdm
 
+from llm_belief.grounding import agent_has_mapping
+
 
 DATA_DIRECTORY = Path("/scratch/h.yan/data")
 PROCESSED_STATEMENTS_PATH = DATA_DIRECTORY / "processed_statements.tsv.gz"
@@ -19,28 +21,36 @@ FILTER_FILENAMES = {
     "famplex": "famplex_stmt_hashes.pkl",
     "chemical-gene": "chemical_gene_stmt_hashes.pkl",
     "gene-go": "gene_go_stmt_hashes.pkl",
+    "mesh": "mesh_stmt_hashes.pkl",
     "fully-grounded": "fully_grounded_stmt_hashes.pkl",
 }
+
+GENE_NAMESPACES = {"HGNC", "UP"}
+GENE_FAMILY_NAMESPACES = GENE_NAMESPACES | {"FPLX"}
 
 
 def statement_has_chemical_gene(statement):
     """Return whether direct agents include a chemical and gene/family."""
-    namespaces = {
-        agent.get_grounding()[0]
-        for agent in statement.agent_list()
-        if agent is not None
-    }
-    return "CHEBI" in namespaces and bool({"HGNC", "FPLX"} & namespaces)
+    agents = [agent for agent in statement.agent_list() if agent is not None]
+    return any(agent_has_mapping(agent, {"CHEBI"}) for agent in agents) and any(
+        agent_has_mapping(agent, GENE_FAMILY_NAMESPACES) for agent in agents
+    )
 
 
 def statement_has_gene_go(statement):
     """Return whether direct agents include a gene/family and a GO term."""
-    namespaces = {
-        agent.get_grounding()[0]
+    agents = [agent for agent in statement.agent_list() if agent is not None]
+    return any(agent_has_mapping(agent, {"GO"}) for agent in agents) and any(
+        agent_has_mapping(agent, GENE_FAMILY_NAMESPACES) for agent in agents
+    )
+
+
+def statement_has_mesh(statement):
+    """Return whether a direct statement Agent has MeSH grounding."""
+    return any(
+        agent is not None and agent.db_refs.get("MESH")
         for agent in statement.agent_list()
-        if agent is not None
-    }
-    return "GO" in namespaces and bool({"HGNC", "FPLX"} & namespaces)
+    )
 
 
 def statement_is_fully_grounded(statement):
@@ -54,17 +64,14 @@ def statement_is_fully_grounded(statement):
 
 def statement_is_gene_only(statement, specific_only):
     """Match INDRA's gene-only filter without retaining a statement batch."""
-    namespaces = ("HGNC", "UP") if specific_only else ("HGNC", "UP", "FPLX")
+    namespaces = GENE_NAMESPACES if specific_only else GENE_FAMILY_NAMESPACES
     for agent in statement.agent_list():
         if agent is None:
             continue
-        if not any(agent.db_refs.get(namespace) for namespace in namespaces):
+        if not agent_has_mapping(agent, namespaces):
             return False
         if any(
-            not any(
-                condition.agent.db_refs.get(namespace)
-                for namespace in namespaces
-            )
+            not agent_has_mapping(condition.agent, namespaces)
             for condition in agent.bound_conditions
         ):
             return False
@@ -75,6 +82,7 @@ def build_statement_hashes(
     processed_statements=PROCESSED_STATEMENTS_PATH,
     filters=tuple(FILTER_FILENAMES),
     output_directory=None,
+    restrict_to=None,
 ):
     """Scan the processed statements once and write selected hash sets."""
     processed_statements = Path(processed_statements)
@@ -86,6 +94,12 @@ def build_statement_hashes(
 
     hash_sets = {name: set() for name in filters}
     needs_chemical = "chemical-gene" in hash_sets
+    if restrict_to:
+        with Path(restrict_to).open("rb") as file:
+            restricted_hashes = {int(value) for value in pickle.load(file)}
+        print(f"restricted_hashes={len(restricted_hashes):,}")
+    else:
+        restricted_hashes = None
 
     csv.field_size_limit(sys.maxsize)
     with gzip.open(
@@ -99,6 +113,11 @@ def build_statement_hashes(
         )
         for row_number, (statement_hash, statement_json) in enumerate(rows, 1):
             statement_hash = int(statement_hash)
+            if (
+                restricted_hashes is not None
+                and statement_hash not in restricted_hashes
+            ):
+                continue
             statement = stmt_from_json(clean_json_loads(statement_json))
             gene_only = (
                 statement_is_gene_only(statement, specific_only=True)
@@ -125,11 +144,17 @@ def build_statement_hashes(
                 and statement_has_gene_go(statement)
             ):
                 hash_sets["gene-go"].add(statement_hash)
+            if "mesh" in hash_sets and statement_has_mesh(statement):
+                hash_sets["mesh"].add(statement_hash)
             if (
                 "fully-grounded" in hash_sets
                 and statement_is_fully_grounded(statement)
             ):
                 hash_sets["fully-grounded"].add(statement_hash)
+            if restricted_hashes is not None:
+                restricted_hashes.discard(statement_hash)
+                if not restricted_hashes:
+                    break
             if row_number % 100_000 == 0:
                 rows.set_postfix(
                     **{
@@ -166,11 +191,17 @@ def main():
         default=tuple(FILTER_FILENAMES),
     )
     parser.add_argument("--output-directory", type=Path)
+    parser.add_argument(
+        "--restrict-to",
+        type=Path,
+        help="Optional pickle of hashes to classify instead of the full dump.",
+    )
     args = parser.parse_args()
     build_statement_hashes(
         args.processed_statements,
         args.filters,
         args.output_directory,
+        args.restrict_to,
     )
 
 

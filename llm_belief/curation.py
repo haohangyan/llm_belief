@@ -6,9 +6,12 @@ from llm_belief.context import (
     get_chemical_context,
     get_go_context,
     get_go_namespace,
+    get_mesh_context,
     statement_has_chemical,
     statement_has_go,
+    statement_has_mesh,
 )
+from llm_belief.grounding import agent_has_mapping
 
 
 ERROR_CATEGORIES = (
@@ -144,14 +147,21 @@ GO_CURATION_INSTRUCTIONS = """GO STATEMENT RULES
   automatically equivalent."""
 
 
+MESH_CURATION_INSTRUCTIONS = """MESH STATEMENT RULES
+- MeSH covers different entity types, including diseases, chemicals, proteins,
+  anatomy, and biological processes. Use the entity type in MeSH context.
+- Treat an exact INDRA ontology mapping as the same entity, but do not equate
+  merely related MeSH concepts.
+- For disease or process targets, Activation and Inhibition mean a causal
+  increase or decrease in occurrence, severity, or extent. Association alone
+  is not sufficient."""
+
+
 _PROTEIN_NAMESPACES = {"HGNC", "UP", "FPLX", "NXPFA", "IP", "PF"}
 
 
 def _is_protein_agent(agent):
-    return bool(
-        agent
-        and any(agent.db_refs.get(namespace) for namespace in _PROTEIN_NAMESPACES)
-    )
+    return bool(agent and agent_has_mapping(agent, _PROTEIN_NAMESPACES))
 
 
 def statement_specific_instruction(statement):
@@ -326,25 +336,35 @@ def build_prompt(
     go_statement = (
         not isinstance(statement, str) and statement_has_go(statement)
     )
+    mesh_statement = (
+        not isinstance(statement, str) and statement_has_mesh(statement)
+    )
     instructions = CURATION_INSTRUCTIONS
     chemical_context = ""
     go_context = ""
+    mesh_entity_context = ""
     if chemical_statement:
         instructions += f"\n\n{CHEMICAL_CURATION_INSTRUCTIONS}"
         chemical_context = get_chemical_context(statement) or ""
     if go_statement:
         instructions += f"\n\n{GO_CURATION_INSTRUCTIONS}"
         go_context = get_go_context(statement) or ""
+    if mesh_statement:
+        instructions += f"\n\n{MESH_CURATION_INSTRUCTIONS}"
+        mesh_entity_context = get_mesh_context(statement) or ""
     abstract_context = f"Abstract:\n{abstract}" if abstract else ""
     entity_context = uniprot_context or ""
     family_context = famplex_context or ""
-    mesh_context = f"MeSH terms: {', '.join(mesh_terms)}" if mesh_terms else ""
+    publication_mesh_context = (
+        f"MeSH terms: {', '.join(mesh_terms)}" if mesh_terms else ""
+    )
     source_context = database_source_context(source_api) or ""
     context_parts = [
         abstract_context,
-        mesh_context,
+        publication_mesh_context,
         chemical_context,
         go_context,
+        mesh_entity_context,
         entity_context,
         family_context,
         source_context,

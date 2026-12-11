@@ -12,6 +12,8 @@ from indra.statements import stmt_from_json
 from indra_db.readonly_dumping.util import clean_json_loads
 from tqdm import tqdm
 
+from llm_belief.grounding import get_agent_mapping
+
 
 NAMESPACE_CATEGORIES = {
     "HGNC": "gene",
@@ -27,9 +29,21 @@ NAMESPACE_CATEGORIES = {
     "GO": "go",
 }
 
+MAPPED_CATEGORIES = (
+    ("FPLX", "famplex"),
+    ("HGNC", "gene"),
+    ("UP", "gene"),
+    ("CHEBI", "chemical"),
+    ("GO", "go"),
+)
+
 
 def agent_category(agent):
-    namespace = agent.get_grounding()[0]
+    for namespace, category in MAPPED_CATEGORIES:
+        if get_agent_mapping(agent, namespace):
+            return category
+
+    namespace, identifier = agent.get_grounding()
     if not namespace:
         namespaces = sorted(
             namespace
@@ -37,6 +51,19 @@ def agent_category(agent):
             if namespace not in {"TEXT", "TEXT_NORM"} and identifier
         )
         namespace = namespaces[0] if namespaces else "UNKNOWN"
+    if namespace == "MESH":
+        from indra.ontology.bio import bio_ontology
+
+        mesh_type = bio_ontology.get_type("MESH", identifier) or "other"
+        return f"mesh_{mesh_type}"
+    if namespace == "MIRBASE":
+        return "mirna_precursor"
+    if namespace == "MIRBASEM":
+        return "mirna_mature"
+    if namespace in {"PF", "IP", "NXPFA"}:
+        return "protein_family"
+    if namespace == "UPPRO":
+        return "protein_product"
     return NAMESPACE_CATEGORIES.get(namespace, namespace.lower())
 
 

@@ -48,7 +48,7 @@ def export_benchmark(
     without_text = 0
     with output.open("w", encoding="utf-8") as file:
         statements = tqdm(
-            iter_tsv_statements(processed_statements),
+            iter_tsv_statements(processed_statements, set(targets_by_statement)),
             desc="Matching curated gene-GO evidence",
             unit="stmt",
             unit_scale=True,
