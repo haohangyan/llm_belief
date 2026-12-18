@@ -297,6 +297,14 @@ The outputs and added CoGEx properties are:
 | `nodes_Evidence_llm_verification.tsv.gz` | `Evidence.llm_explanation` | LLM explanation text |
 | `edges_indra_rel_llm_verification.tsv.gz` | `indra_rel.llm_strength` | `weak`, `medium`, `strong` |
 
+The Evidence update also keeps `expected_stmt_hash` and
+`expected_source_hash` from the source node file. Evidence IDs are sequential
+and are not stable across CoGEx builds, so do not apply this file with the
+generic ID-only partial node importer. Use the generated
+`ingest_Evidence_llm_verification.cypher` query instead. It uses `MATCH` and
+checks both hashes before setting either LLM property, so a file from another
+CoGEx build cannot silently attach an explanation to the wrong Evidence node.
+
 Statement correctness levels are calculated as follows:
 
 - `weak`: at most 33.33% of evidence is correct;

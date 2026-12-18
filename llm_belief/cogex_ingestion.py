@@ -16,6 +16,8 @@ from tqdm import tqdm
 EVIDENCE_TABLE = "llm_evidence_curation"
 STATEMENT_TABLE = "llm_statement_correctness"
 STATEMENT_PROPERTY = "llm_strength:string"
+EXPECTED_STATEMENT_PROPERTY = "expected_stmt_hash:long"
+EXPECTED_SOURCE_PROPERTY = "expected_source_hash:long"
 HASH_MASK = (1 << 64) - 1
 PYSTOW_HOME = Path(os.environ.get("PYSTOW_HOME", Path.home() / ".data"))
 DEFAULT_EVIDENCE_NODES = (
@@ -93,6 +95,8 @@ def write_evidence_updates(connection, source, output):
         writer.writerow((
             "id:ID",
             ":LABEL",
+            EXPECTED_STATEMENT_PROPERTY,
+            EXPECTED_SOURCE_PROPERTY,
             "llm_verification:string",
             "llm_explanation:string",
         ))
@@ -118,6 +122,8 @@ def write_evidence_updates(connection, source, output):
             writer.writerow((
                 row[id_index],
                 "Evidence",
+                int(row[statement_index]),
+                int(source_hash),
                 verification,
                 explanation,
             ))
@@ -129,6 +135,30 @@ def write_evidence_updates(connection, source, output):
             "file came from the same CoGEx build."
         )
     return counts, missing_source_hash
+
+
+def write_evidence_ingestion_query(output, update_file, batch_size):
+    """Write a guarded Cypher query for applying Evidence LLM properties.
+
+    Evidence IDs are sequential build-local identifiers. The generated query
+    therefore checks the statement and source hashes from the source node file
+    before changing an existing Evidence node. ``MATCH`` is used deliberately:
+    a mismatched update file must never create a new Evidence node.
+    """
+    query = f"""\
+LOAD CSV WITH HEADERS
+FROM 'file:///{update_file.name}' AS row
+FIELDTERMINATOR '\\t'
+CALL (row) {{
+    MATCH (e:Evidence {{id: row['id:ID']}})
+    WHERE e.stmt_hash = toInteger(row['{EXPECTED_STATEMENT_PROPERTY}'])
+      AND apoc.convert.fromJsonMap(e.evidence).source_hash =
+          toInteger(row['{EXPECTED_SOURCE_PROPERTY}'])
+    SET e.llm_verification = row['llm_verification:string'],
+        e.llm_explanation = row['llm_explanation:string']
+}} IN TRANSACTIONS OF {batch_size} ROWS;
+"""
+    output.write_text(query)
 
 
 def statement_strength(correctness_percent, total_count):
@@ -245,7 +275,9 @@ def main():
         args.output_directory / "edges_indra_rel_llm_verification.tsv.gz"
     )
 
-    uri = f"file:{args.database.resolve()}?mode=ro"
+    # The curation database is a completed, immutable pipeline input. Opening it
+    # as immutable avoids SQLite lock traffic on shared HPC filesystems.
+    uri = f"file:{args.database.resolve()}?mode=ro&immutable=1"
     with sqlite3.connect(uri, uri=True) as connection:
         required_tables = set()
         if not args.evidence_only:
@@ -257,10 +289,18 @@ def main():
             evidence_output = (
                 args.output_directory / "nodes_Evidence_llm_verification.tsv.gz"
             )
+            evidence_query_output = (
+                args.output_directory / "ingest_Evidence_llm_verification.cypher"
+            )
             evidence_counts, missing_source_hash = write_evidence_updates(
                 connection,
                 args.evidence_nodes,
                 evidence_output,
+            )
+            write_evidence_ingestion_query(
+                evidence_query_output,
+                evidence_output,
+                args.batch_size,
             )
         if not args.evidence_only:
             statement_counts = write_statement_updates(
@@ -272,6 +312,7 @@ def main():
 
     if not args.statements_only:
         print(f"evidence_output={evidence_output}")
+        print(f"evidence_ingestion_query={evidence_query_output}")
         print(
             f"evidence_correct={evidence_counts['correct']:,} "
             f"evidence_incorrect={evidence_counts['incorrect']:,} "
